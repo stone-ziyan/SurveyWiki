@@ -1,0 +1,7 @@
+SurveyWiki includes third-party open-source dependencies.
+
+Primary runtime dependencies are declared in:
+- requirements.txt
+
+Each dependency remains under its own license terms.
+When redistributing SurveyWiki, keep this notice and the LICENSE file.

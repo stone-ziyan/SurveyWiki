@@ -1,0 +1,38 @@
+# Runtime Directory Chart
+
+> On-demand reference for the repo layout. The main `CLAUDE.md` keeps only the schema and rules that should stay in immediate context.
+
+```text
+wiki/
+├── CLAUDE.md          ← runtime schema
+├── index.md           ← content catalog (YAML)
+├── log.md             ← chronological log (append-only)
+├── papers/            ← structured paper summaries
+├── concepts/          ← cross-paper technical concepts
+├── topics/            ← research direction maps
+├── people/            ← researcher profiles
+├── claims/            ← testable research claims
+├── outputs/           ← generated query artifacts
+└── graph/             ← auto-generated (do not edit)
+    ├── edges.jsonl
+    ├── context_brief.md
+    └── open_questions.md
+
+raw/
+├── papers/            ← user-owned .tex / .pdf sources
+├── discovered/        ← externally fetched papers from /init
+├── tmp/               ← /init-generated prepared local sources (synthetic / translated sidecars)
+├── notes/             ← user-owned .md notes
+└── web/               ← user-owned HTML / Markdown
+
+config/
+├── .env.example
+└── settings.local.json.example
+```
+
+## Fast Reminders
+
+- `raw/papers/`, `raw/notes/`, and `raw/web/` are user-owned inputs.
+- `raw/discovered/` is for fetched external papers, not user drop-ins.
+- `raw/tmp/` is generated intermediate state for `/init`.
+- `graph/` is derived and should be maintained only through `tools/research_wiki.py`.

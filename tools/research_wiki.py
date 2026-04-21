@@ -1,0 +1,2394 @@
+#!/usr/bin/env python3
+"""SurveyWiki — Wiki Knowledge Engine.
+
+Core operations for a wiki-centric knowledge base: entity metadata read/write,
+typed graph management, knowledge-state queries, context compilation, lifecycle
+enforcement, and audit logging.
+
+Called by skills via:  Bash: python3 tools/research_wiki.py <command> [args]
+
+Commands:
+    # Infrastructure
+    init <wiki_root>
+    slug "<title>"
+    log <wiki_root> "<message>"
+
+    # Frontmatter operations
+    read-meta <path> [field]
+    set-meta <path> <field> <value> [--append]
+
+    # Graph operations
+    add-edge <wiki_root> --from <id> --to <id> --type <type> [--evidence "..."]
+    batch-edges <wiki_root>                          # reads JSON array from stdin
+
+    # Knowledge queries
+    find <wiki_root> <entity_type> [--field value ...]
+    query <wiki_root> <subquery> [options]
+    neighbors <wiki_root> <node_id> [--depth N] [--edge-type T] [--incoming|--outgoing]
+
+    # Derived data
+    compile-context <wiki_root> --for <purpose> [--max-chars 8000]
+    rebuild-context-brief <wiki_root> [--max-chars 8000]   # alias for compile-context --for general
+    rebuild-open-questions <wiki_root>
+    rebuild-index <wiki_root>
+
+    # Lifecycle
+    transition <path> --to <status> [--reason "..."]
+
+    # Statistics
+    stats <wiki_root> [--json]
+    maturity <wiki_root> [--json]
+
+    # Checkpoint (batch operation resume)
+    checkpoint-save <wiki_root> <task_id> <item> [--failed]
+    checkpoint-load <wiki_root> <task_id>
+    checkpoint-clear <wiki_root> <task_id>
+    checkpoint-set-meta <wiki_root> <task_id> <key> <value>
+    checkpoint-get-meta <wiki_root> <task_id> [<key>]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+# ENTITY_DIRS / VALID_EDGE_TYPES are re-exported from _schemas so this module
+# and lint.py share a single source of truth — see tools/_schemas.py.
+from _schemas import ENTITY_DIRS, VALID_EDGE_TYPES  # noqa: E402
+
+DERIVED_DIR = "graph"
+
+STOP_WORDS = frozenset({
+    "a", "an", "the", "of", "for", "in", "on", "with", "via",
+    "and", "to", "by", "is", "are", "from", "that", "this",
+    "its", "at", "as", "or", "be", "it", "not", "but", "we",
+    "can", "do", "has", "have", "was", "were", "been", "our",
+})
+
+FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---", re.DOTALL)
+
+# ---------------------------------------------------------------------------
+# Slug generation
+# ---------------------------------------------------------------------------
+
+def slugify(title: str) -> str:
+    """Generate a kebab-case slug from a paper/concept title.
+
+    Rules (from product CLAUDE.md):
+      - All lowercase, hyphen-separated, no spaces
+      - Extract meaningful keywords from title, drop stop words
+      - Keep first 5-6 keywords for reasonable length
+
+    Examples:
+        >>> slugify("LoRA: Low-Rank Adaptation of Large Language Models")
+        'lora-low-rank-adaptation-large-language-models'
+        >>> slugify("Attention Is All You Need")
+        'attention-all-you-need'
+    """
+    # Normalize: lowercase, replace non-alphanum with spaces
+    text = re.sub(r"[^a-z0-9\s]", " ", title.lower())
+    words = text.split()
+    # Filter stop words but keep short meaningful words (3+ chars or known terms)
+    keywords = [w for w in words if w not in STOP_WORDS and len(w) > 1]
+    if not keywords:
+        keywords = [w for w in words if w]  # fallback: keep all
+    if not keywords:
+        return "untitled"
+    # Cap at 6 keywords to keep slugs manageable
+    return "-".join(keywords[:6])
+
+
+# ---------------------------------------------------------------------------
+# Wiki init
+# ---------------------------------------------------------------------------
+
+def init_wiki(wiki_root: str) -> None:
+    """Initialize wiki directory structure with all core entity dirs and graph/.
+
+    Creates:
+      - core entity directories (papers, concepts, topics, people, claims)
+      - graph/ with empty edges.jsonl, context_brief.md, open_questions.md
+      - outputs/
+      - index.md, log.md (if they don't exist)
+    """
+    root = Path(wiki_root)
+
+    # Entity directories
+    for d in ENTITY_DIRS:
+        (root / d).mkdir(parents=True, exist_ok=True)
+
+    # Derived graph directory
+    graph = root / DERIVED_DIR
+    graph.mkdir(parents=True, exist_ok=True)
+
+    # Outputs directory
+    (root / "outputs").mkdir(parents=True, exist_ok=True)
+
+    # Seed files (only if they don't already exist)
+    _write_if_missing(root / "index.md", _initial_index())
+    _write_if_missing(root / "log.md", _initial_log())
+    _write_if_missing(graph / "edges.jsonl", "")
+    _write_if_missing(graph / "context_brief.md",
+                      "# Query Pack\n\n_Auto-generated compressed context. Do not edit._\n")
+    _write_if_missing(graph / "open_questions.md",
+                      "# Gap Map\n\n_Auto-generated open questions. Do not edit._\n")
+
+    append_log(wiki_root, "init | wiki initialized")
+    print(json.dumps({"status": "ok", "wiki_root": str(root)}))
+
+
+def _write_if_missing(path: Path, content: str) -> None:
+    if not path.exists():
+        path.write_text(content, encoding="utf-8")
+
+
+def _initial_index() -> str:
+    sections = []
+    for entity in ENTITY_DIRS:
+        sections.append(f"{entity}:")
+    return "# Wiki Index\n\n" + "\n".join(sections) + "\n"
+
+
+def _initial_log() -> str:
+    return "# SurveyWiki Log\n\n"
+
+
+# ---------------------------------------------------------------------------
+# Edge management
+# ---------------------------------------------------------------------------
+
+def add_edge(wiki_root: str, from_id: str, to_id: str,
+             edge_type: str, evidence: str = "") -> None:
+    """Append a typed edge to graph/edges.jsonl with dedup and entity validation."""
+    if edge_type not in VALID_EDGE_TYPES:
+        print(json.dumps({
+            "status": "error",
+            "message": f"Unknown edge type '{edge_type}'. Valid: {sorted(VALID_EDGE_TYPES)}"
+        }))
+        sys.exit(1)
+
+    root = Path(wiki_root)
+    edges_path = root / DERIVED_DIR / "edges.jsonl"
+    edges_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Entity existence validation
+    warnings: list[str] = []
+    for node_id in (from_id, to_id):
+        if "/" in node_id:
+            entity_path = root / f"{node_id}.md"
+            if not entity_path.exists():
+                msg = f"{node_id}.md not found"
+                warnings.append(msg)
+                print(msg, file=sys.stderr)
+
+    # Dedup: check existing edges
+    if edges_path.exists():
+        for line in edges_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if (e.get("from") == from_id
+                    and e.get("to") == to_id
+                    and e.get("type") == edge_type):
+                result: dict = {"status": "exists",
+                                "message": f"{from_id} --{edge_type}--> {to_id}"}
+                if warnings:
+                    result["warnings"] = warnings
+                print(json.dumps(result))
+                return
+
+    edge = {
+        "from": from_id,
+        "to": to_id,
+        "type": edge_type,
+        "evidence": evidence,
+        "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+    }
+
+    with open(edges_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(edge, ensure_ascii=False) + "\n")
+
+    result2: dict = {"status": "ok",
+                     "edge": f"{from_id} --{edge_type}--> {to_id}"}
+    if warnings:
+        result2["warnings"] = warnings
+    print(json.dumps(result2))
+
+
+def load_edges(wiki_root: str) -> list[dict]:
+    """Load all edges from edges.jsonl."""
+    edges_path = Path(wiki_root) / DERIVED_DIR / "edges.jsonl"
+    edges = []
+    if not edges_path.exists():
+        return edges
+    for line in edges_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            edges.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return edges
+
+
+def dedup_edges(wiki_root: str) -> None:
+    """Deduplicate edges.jsonl by (from, to, type), keeping first occurrence.
+
+    Intended for use after parallel ingest: multiple agents may have added
+    identical edges in their isolated worktrees, resulting in duplicates after
+    the worktree branches are merged.
+    """
+    edges_path = Path(wiki_root) / DERIVED_DIR / "edges.jsonl"
+    if not edges_path.exists():
+        print(json.dumps({"status": "ok", "kept": 0, "removed": 0}))
+        return
+
+    lines = edges_path.read_text(encoding="utf-8").splitlines()
+    seen: set[tuple[str, str, str]] = set()
+    kept: list[str] = []
+    removed = 0
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            e = json.loads(stripped)
+            triple = (e.get("from", ""), e.get("to", ""), e.get("type", ""))
+            if triple not in seen:
+                seen.add(triple)
+                kept.append(stripped)
+            else:
+                removed += 1
+        except json.JSONDecodeError:
+            kept.append(stripped)  # preserve malformed lines
+
+    edges_path.write_text(
+        "\n".join(kept) + ("\n" if kept else ""), encoding="utf-8"
+    )
+    print(json.dumps({"status": "ok", "kept": len(kept), "removed": removed}))
+
+
+# ---------------------------------------------------------------------------
+# Query pack generation
+# ---------------------------------------------------------------------------
+
+def _is_linked_worktree() -> bool:
+    # Linked worktrees have distinct --git-dir and --git-common-dir; the primary
+    # checkout has them equal. Used to block graph rebuilds from /init subagents:
+    # their worktree rebuilds collide on merge with the orchestrator's final one.
+    try:
+        git_dir = subprocess.run(
+            ["git", "rev-parse", "--git-dir"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        common_dir = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return False
+    return Path(git_dir).resolve() != Path(common_dir).resolve()
+
+
+def _refuse_in_linked_worktree(cmd: str) -> None:
+    if _is_linked_worktree():
+        print(
+            f"error: {cmd} is not permitted inside a linked git worktree.\n"
+            "Graph rebuilds must run from the primary checkout; the /init "
+            "orchestrator rebuilds once after all subagent merges. See "
+            "init/SKILL.md INIT MODE.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+
+def rebuild_context_brief(wiki_root: str, max_chars: int = 8000) -> None:
+    """Backward-compatible alias for ``compile_context --for general``."""
+    _refuse_in_linked_worktree("rebuild-context-brief")
+    compile_context(wiki_root, "general", max_chars)
+
+
+# ---------------------------------------------------------------------------
+# Gap map generation
+# ---------------------------------------------------------------------------
+
+def rebuild_open_questions(wiki_root: str) -> None:
+    """Scan wiki pages for open questions / research gaps and write open_questions.md.
+
+    Sources:
+      - papers/: ## Open questions section
+      - topics/: ## Research gaps and ## Open problems sections
+      - concepts/: ## Open problems section
+      - claims/: status == 'proposed' or 'weakly_supported'
+    """
+    _refuse_in_linked_worktree("rebuild-open-questions")
+    root = Path(wiki_root)
+    gaps: list[str] = []
+
+    # From papers: open questions
+    _collect_section_items(root / "papers", "Open questions", gaps, "paper")
+
+    # From topics: research gaps + open problems
+    _collect_section_items(root / "topics", "Research gaps", gaps, "topic")
+    _collect_section_items(root / "topics", "Open problems", gaps, "topic")
+
+    # From concepts: open problems
+    _collect_section_items(root / "concepts", "Open problems", gaps, "concept")
+
+    # From claims: under-supported claims
+    claims_dir = root / "claims"
+    if claims_dir.exists():
+        for f in sorted(claims_dir.glob("*.md")):
+            fm = _parse_frontmatter(f)
+            status = fm.get("status", "")
+            if status in ("proposed", "weakly_supported"):
+                title = fm.get("title", f.stem)
+                gaps.append(f"- [claim/{f.stem}] {title} (status: {status})")
+
+    # Write
+    content = "# Gap Map\n\n_Auto-generated open questions. Do not edit._\n\n"
+    if gaps:
+        content += "\n".join(gaps) + "\n"
+    else:
+        content += "_No gaps detected yet._\n"
+
+    gap_path = root / DERIVED_DIR / "open_questions.md"
+    gap_path.write_text(content, encoding="utf-8")
+    print(json.dumps({"status": "ok", "gaps": len(gaps)}))
+
+
+def _collect_section_items(directory: Path, section_name: str,
+                           out: list[str], source_type: str) -> None:
+    """Extract bullet items from a named markdown section across all files in a dir."""
+    if not directory.exists():
+        return
+    for f in sorted(directory.glob("*.md")):
+        content = f.read_text(encoding="utf-8")
+        lines = content.split("\n")
+        in_section = False
+        for line in lines:
+            # Detect section header (## Open questions, ## Research gaps, etc.)
+            if re.match(rf"^##\s+{re.escape(section_name)}\s*$", line, re.IGNORECASE):
+                in_section = True
+                continue
+            # Stop at next section header
+            if in_section and re.match(r"^##\s+", line):
+                break
+            # Collect bullet items
+            if in_section and line.strip().startswith("-"):
+                item = line.strip().lstrip("- ").strip()
+                if item:
+                    out.append(f"- [{source_type}/{f.stem}] {item}")
+
+
+# ---------------------------------------------------------------------------
+# Entity search: find
+# ---------------------------------------------------------------------------
+
+_COMPARE_RE = re.compile(r"^([<>]=?|!=)(.+)$")
+
+
+def _match_filter(actual, pattern_str: str) -> bool:
+    """Check if *actual* matches *pattern_str* (supports <, >, <=, >=, !=)."""
+    m = _COMPARE_RE.match(pattern_str)
+    if m:
+        op, threshold_s = m.group(1), m.group(2)
+        try:
+            threshold = float(threshold_s)
+            actual_num = float(actual) if not isinstance(actual, (int, float)) else actual
+        except (ValueError, TypeError):
+            return False
+        if op == "<":
+            return actual_num < threshold
+        if op == ">":
+            return actual_num > threshold
+        if op == "<=":
+            return actual_num <= threshold
+        if op == ">=":
+            return actual_num >= threshold
+        if op == "!=":
+            return actual_num != threshold
+    # Exact string match
+    return str(actual) == pattern_str
+
+
+def find_entities(wiki_root: str, entity_type: str,
+                  filters: list[tuple[str, str]]) -> None:
+    """Search entities of a given type by frontmatter field filters."""
+    root = Path(wiki_root)
+    entity_dir = root / entity_type
+
+    if not entity_dir.exists():
+        print(json.dumps([]))
+        return
+
+    results: list[dict] = []
+    for f in sorted(entity_dir.glob("*.md")):
+        fm = _parse_frontmatter(f)
+        if not fm:
+            continue
+
+        match = True
+        for field, pattern in filters:
+            val = fm.get(field)
+            if val is None:
+                match = False
+                break
+            # If val is a list, check if pattern is in the list
+            if isinstance(val, list):
+                if pattern not in [str(x) for x in val]:
+                    match = False
+                    break
+            elif not _match_filter(val, pattern):
+                match = False
+                break
+
+        if match:
+            results.append({"slug": f.stem, **fm})
+
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Semantic dedup: find-similar-concept / find-similar-claim
+# ---------------------------------------------------------------------------
+#
+# These two queries answer the question: "before I create a new concept/claim
+# with this title, does the wiki already have one that means the same thing?"
+#
+# They are deterministic (no LLM) and use only token-level matching, but they
+# are tuned for high recall — the LLM caller does the final semantic judgment
+# from a small ranked list. Designed to be invoked from /ingest BEFORE any
+# concept or claim is created, to prevent the "subagent A and subagent B both
+# create textual-gradient-descent under different slugs" failure mode.
+#
+# find-similar-concept scans only wiki/concepts/ in this setup and is
+# intentionally tuned for high recall to minimize duplicate concept pages.
+#
+# Score calibration:
+#   1.00  exact normalized match (case + stop-words ignored)
+#   0.85  one phrase fully contains the other (after normalization)
+#   0.40-0.84  Jaccard similarity of content tokens, scaled
+#   < 0.40  not returned
+#
+# Both functions return a JSON list sorted descending by score so the LLM can
+# scan the top-k. Empty list means "safe to create a new entity".
+
+
+def _normalize_text(text: str) -> str:
+    """Lowercase + strip punctuation + collapse whitespace. Used for phrase match."""
+    text = re.sub(r"[^a-z0-9\s]", " ", text.lower())
+    return " ".join(text.split())
+
+
+def _content_tokens(text: str) -> set[str]:
+    """Tokenize text into a set of content words (drop stop words and short tokens).
+
+    Used for Jaccard similarity. The same tokenizer is used on both sides of
+    each comparison so the result is symmetric.
+    """
+    if not text:
+        return set()
+    text = re.sub(r"[^a-z0-9\s]", " ", text.lower())
+    tokens = set()
+    for w in text.split():
+        if len(w) >= 3 and w not in STOP_WORDS:
+            tokens.add(w)
+    return tokens
+
+
+_CLAIM_CANONICAL_MAP = {
+    "outperform": "beat", "outperforms": "beat", "outperformed": "beat",
+    "outperforming": "beat", "beats": "beat", "beaten": "beat",
+    "exceed": "beat", "exceeds": "beat", "exceeded": "beat",
+    "surpass": "beat", "surpasses": "beat", "surpassed": "beat",
+    "improve": "beat", "improves": "beat", "improved": "beat",
+    "improvement": "beat", "improvements": "beat",
+    "better": "beat", "best": "beat",
+    "achieve": "beat", "achieves": "beat", "achieved": "beat",
+    "produce": "produce", "produces": "produce", "produced": "produce",
+    "producing": "produce", "production": "produce",
+    "generate": "produce", "generates": "produce", "generated": "produce",
+    "generating": "produce", "generation": "produce",
+    "optimize": "produce", "optimizes": "produce", "optimized": "produce",
+    "optimizing": "produce", "optimization": "produce",
+    "discover": "produce", "discovers": "produce", "discovered": "produce",
+    "create": "produce", "creates": "produce", "created": "produce",
+    "human": "human", "humans": "human",
+    "manual": "human", "manually": "human",
+    "expert": "human", "experts": "human", "expertly": "human",
+    "handwritten": "human", "handcrafted": "human",
+    "prompts": "prompt", "instructions": "instruction",
+    "models": "model", "papers": "paper", "methods": "method",
+    "results": "result", "tasks": "task", "datasets": "dataset",
+    "benchmarks": "benchmark", "experiments": "experiment",
+    "claims": "claim", "concepts": "concept",
+    "llms": "llm", "lms": "llm",
+}
+
+
+def _claim_tokens(text: str) -> set[str]:
+    """Tokenize a claim title with synonym canonicalization (claims only)."""
+    return {_CLAIM_CANONICAL_MAP.get(t, t) for t in _content_tokens(text)}
+
+
+def _phrase_match_score(a: str, b: str) -> float:
+    """Score two short phrases (titles, aliases) for semantic similarity.
+
+    Returns 0.0 - 1.0. Score floor for return is 0.4 (lower → caller drops it).
+    """
+    if not a or not b:
+        return 0.0
+    na, nb = _normalize_text(a), _normalize_text(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if na in nb or nb in na:
+        shorter = na if len(na) < len(nb) else nb
+        if len(shorter.split()) >= 2:
+            return 0.85
+    ta, tb = _content_tokens(a), _content_tokens(b)
+    if not ta or not tb:
+        return 0.0
+    inter = len(ta & tb)
+    union = len(ta | tb)
+    if union == 0:
+        return 0.0
+    j = inter / union
+    if j >= 0.7:
+        return j
+    if j >= 0.4:
+        return 0.4 + (j - 0.4) * 0.5
+    return 0.0
+
+
+def _scan_entity_dir_for_similar(entity_dir: Path, entity_type: str,
+                                 candidate_names: list[str]) -> list[dict]:
+    """Scan one directory for concept-shaped entities similar to the candidate.
+
+    Returns match dicts tagged with entity_type so the caller can branch on it.
+    """
+    if not entity_dir.exists():
+        return []
+    matches: list[dict] = []
+    for f in sorted(entity_dir.glob("*.md")):
+        fm = _parse_frontmatter(f)
+        if not fm:
+            continue
+        existing_title = fm.get("title", "") or ""
+        existing_aliases = fm.get("aliases", []) or []
+        if not isinstance(existing_aliases, list):
+            existing_aliases = []
+        existing_names = [existing_title] + [str(a) for a in existing_aliases]
+
+        best_score = 0.0
+        best_pair: tuple[str, str] | None = None
+        for cn in candidate_names:
+            for en in existing_names:
+                s = _phrase_match_score(cn, en)
+                if s > best_score:
+                    best_score = s
+                    best_pair = (cn, en)
+
+        if best_score >= 0.40:
+            reason = ""
+            if best_pair:
+                cn, en = best_pair
+                if best_score >= 1.0:
+                    reason = f"exact normalized match: '{cn}' == '{en}'"
+                elif best_score >= 0.85:
+                    reason = f"phrase containment: '{cn}' ↔ '{en}'"
+                else:
+                    reason = f"token overlap (Jaccard): '{cn}' ↔ '{en}'"
+            matches.append({
+                "entity_type": entity_type,
+                "slug": f.stem,
+                "title": existing_title,
+                "aliases": [str(a) for a in existing_aliases],
+                "key_papers": fm.get("key_papers", []) or [],
+                "maturity": fm.get("maturity", ""),
+                "score": round(best_score, 3),
+                "match_reason": reason,
+            })
+    return matches
+
+
+def find_similar_concept(wiki_root: str, candidate_title: str,
+                         candidate_aliases: list[str] | None = None) -> None:
+    """Find existing concepts that overlap with the candidate.
+
+    Output: JSON list of {entity_type, slug, title, aliases, score, match_reason}.
+    Empty list means "safe to create a new concept page".
+    """
+    root = Path(wiki_root)
+    candidate_aliases = candidate_aliases or []
+    candidate_names = [candidate_title] + [a for a in candidate_aliases if a]
+
+    matches: list[dict] = []
+    matches.extend(_scan_entity_dir_for_similar(
+        root / "concepts", "concept", candidate_names))
+
+    matches.sort(key=lambda m: -m["score"])
+    print(json.dumps(matches, ensure_ascii=False, indent=2))
+
+
+def find_similar_claim(wiki_root: str, candidate_title: str,
+                       candidate_tags: list[str] | None = None) -> None:
+    """Find existing claims that semantically overlap with the candidate.
+
+    Claims are full propositions; uses canonicalized token Jaccard with a
+    tag-overlap tiebreaker. Claims live only in wiki/claims/.
+
+    Output: JSON list of {slug, title, tags, status, confidence, score, match_reason}.
+    """
+    root = Path(wiki_root)
+    claims_dir = root / "claims"
+    if not claims_dir.exists():
+        print(json.dumps([]))
+        return
+
+    candidate_tags_set = {t.strip().lower() for t in (candidate_tags or []) if t.strip()}
+    cand_tokens = _claim_tokens(candidate_title)
+    cand_norm = _normalize_text(candidate_title)
+
+    matches: list[dict] = []
+    for f in sorted(claims_dir.glob("*.md")):
+        fm = _parse_frontmatter(f)
+        if not fm:
+            continue
+        existing_title = fm.get("title", "") or ""
+        if not existing_title:
+            continue
+
+        ex_tokens = _claim_tokens(existing_title)
+        ex_tags = fm.get("tags", []) or []
+        ex_tags_set = {str(t).strip().lower() for t in ex_tags if str(t).strip()}
+        shared_tags = candidate_tags_set & ex_tags_set if candidate_tags_set else set()
+
+        score = 0.0
+        reason = ""
+        if cand_norm == _normalize_text(existing_title):
+            score = 1.0
+            reason = "exact title match"
+        elif cand_tokens and ex_tokens:
+            ex_norm = _normalize_text(existing_title)
+            if len(cand_norm) < len(ex_norm):
+                shorter, longer = cand_norm, ex_norm
+            else:
+                shorter, longer = ex_norm, cand_norm
+            if shorter in longer and len(shorter.split()) >= 3:
+                score = 0.80
+                reason = f"phrase containment: '{shorter}' ⊂ '{longer}'"
+            else:
+                inter = len(cand_tokens & ex_tokens)
+                union = len(cand_tokens | ex_tokens)
+                j = inter / union if union else 0.0
+                jaccard_floor = 0.30 if shared_tags else 0.45
+                if j >= 0.7:
+                    score = j
+                    reason = f"canonicalized token Jaccard {j:.2f}"
+                elif j >= jaccard_floor:
+                    score = 0.40 + (j - jaccard_floor) * 0.6
+                    reason = f"canonicalized token Jaccard {j:.2f}"
+
+        if score < 0.40:
+            continue
+
+        if shared_tags:
+            tag_boost = min(0.05 + 0.02 * len(shared_tags), 0.10)
+            if score < 1.0:
+                score = min(score + tag_boost, 0.95)
+            reason += f"; tags shared: {sorted(shared_tags)}"
+
+        matches.append({
+            "slug": f.stem,
+            "title": existing_title,
+            "tags": [str(t) for t in ex_tags],
+            "status": fm.get("status", ""),
+            "confidence": fm.get("confidence", ""),
+            "source_papers": fm.get("source_papers", []) or [],
+            "score": round(score, 3),
+            "match_reason": reason,
+        })
+
+    matches.sort(key=lambda m: -m["score"])
+    print(json.dumps(matches, ensure_ascii=False, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Named queries: cross-entity knowledge state
+# ---------------------------------------------------------------------------
+
+def query_weak_claims(wiki_root: str, threshold: float = 0.5) -> None:
+    """Find claims with low confidence or weak status."""
+    root = Path(wiki_root)
+    claims_dir = root / "claims"
+    if not claims_dir.exists():
+        print(json.dumps([]))
+        return
+
+    results: list[dict] = []
+    for f in sorted(claims_dir.glob("*.md")):
+        fm = _parse_frontmatter(f)
+        if not fm:
+            continue
+        status = fm.get("status", "")
+        confidence = fm.get("confidence", 1.0)
+        try:
+            conf_f = float(confidence)
+        except (ValueError, TypeError):
+            conf_f = 1.0
+
+        evidence = fm.get("evidence", [])
+        ev_count = len(evidence) if isinstance(evidence, list) else 0
+
+        if conf_f < threshold or status in ("proposed", "weakly_supported"):
+            results.append({
+                "slug": f.stem,
+                "title": fm.get("title", f.stem),
+                "status": status,
+                "confidence": conf_f,
+                "evidence_count": ev_count,
+            })
+
+    # Sort by confidence ascending (weakest first)
+    results.sort(key=lambda x: x["confidence"])
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+
+
+def query_evidence_for(wiki_root: str, claim_slug: str) -> None:
+    """Trace all evidence connected to a claim from pages and graph edges."""
+    root = Path(wiki_root)
+    claim_path = root / "claims" / f"{claim_slug}.md"
+
+    if not claim_path.exists():
+        print(json.dumps({"status": "error",
+                          "message": f"Claim not found: {claim_slug}"}))
+        sys.exit(1)
+
+    fm = _parse_frontmatter(claim_path)
+    edges = load_edges(wiki_root)
+
+    # Evidence from frontmatter
+    evidence = fm.get("evidence", [])
+    source_papers = fm.get("source_papers", [])
+
+    # Evidence from edges
+    edges_in = [e for e in edges if e.get("to") == f"claims/{claim_slug}"]
+    edges_out = [e for e in edges if e.get("from") == f"claims/{claim_slug}"]
+
+    supporting = [e for e in edges_in if e.get("type") == "supports"]
+    contradicting = [e for e in edges_in if e.get("type") == "contradicts"]
+
+    # Determine net evidence strength
+    strong_count = sum(1 for e in (evidence if isinstance(evidence, list) else [])
+                       if isinstance(e, dict) and e.get("strength") == "strong")
+    total_count = len(evidence) if isinstance(evidence, list) else 0
+    if strong_count >= 2:
+        net = "strong"
+    elif total_count > 0:
+        net = "moderate"
+    else:
+        net = "weak"
+
+    print(json.dumps({
+        "claim": {"slug": claim_slug, **fm},
+        "source_papers": source_papers,
+        "evidence": evidence,
+        "supporting": supporting,
+        "contradicting": contradicting,
+        "edges_out": edges_out,
+        "net_strength": net,
+    }, ensure_ascii=False, indent=2))
+
+
+def query_ready_to_test(wiki_root: str) -> None:
+    """Find ideas in proposed status with no linked experiments."""
+    root = Path(wiki_root)
+    ideas_dir = root / "ideas"
+    if not ideas_dir.exists():
+        print(json.dumps([]))
+        return
+
+    results: list[dict] = []
+    for f in sorted(ideas_dir.glob("*.md")):
+        fm = _parse_frontmatter(f)
+        if not fm:
+            continue
+        status = fm.get("status", "")
+        linked = fm.get("linked_experiments", [])
+        if status == "proposed" and not linked:
+            results.append({
+                "slug": f.stem,
+                "title": fm.get("title", f.stem),
+                "priority": fm.get("priority", 3),
+                "origin_gaps": fm.get("origin_gaps", []),
+                "domain": fm.get("domain", ""),
+            })
+
+    # Sort by priority descending
+    results.sort(key=lambda x: x.get("priority", 0), reverse=True)
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+
+
+def query_orphans(wiki_root: str) -> None:
+    """Find entities with no edges in the graph."""
+    root = Path(wiki_root)
+    edges = load_edges(wiki_root)
+
+    # Collect all nodes referenced in edges
+    referenced: set[str] = set()
+    for e in edges:
+        referenced.add(e.get("from", ""))
+        referenced.add(e.get("to", ""))
+
+    # Scan all entity files
+    orphans: list[dict] = []
+    for entity_type in ENTITY_DIRS:
+        entity_dir = root / entity_type
+        if not entity_dir.exists():
+            continue
+        for f in sorted(entity_dir.glob("*.md")):
+            node_id = f"{entity_type}/{f.stem}"
+            if node_id not in referenced:
+                orphans.append({"entity": node_id, "type": entity_type})
+
+    print(json.dumps(orphans, ensure_ascii=False, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Graph traversal: neighbors
+# ---------------------------------------------------------------------------
+
+def neighbors(wiki_root: str, node_id: str, depth: int = 1,
+              edge_types: list[str] | None = None,
+              direction: str = "both") -> None:
+    """BFS traversal from a node in the edge graph.
+
+    Args:
+        direction: "both", "incoming", or "outgoing"
+    """
+    edges = load_edges(wiki_root)
+
+    # Build adjacency lists
+    adj_out: dict[str, list[dict]] = defaultdict(list)
+    adj_in: dict[str, list[dict]] = defaultdict(list)
+    for e in edges:
+        etype = e.get("type", "")
+        if edge_types and etype not in edge_types:
+            continue
+        src, dst = e.get("from", ""), e.get("to", "")
+        adj_out[src].append({"id": dst, "edge": etype, "direction": "outgoing",
+                             "evidence": e.get("evidence", "")})
+        adj_in[dst].append({"id": src, "edge": etype, "direction": "incoming",
+                            "evidence": e.get("evidence", "")})
+
+    # BFS
+    visited: set[str] = {node_id}
+    current_level: set[str] = {node_id}
+    all_nodes: list[dict] = []
+
+    for _ in range(depth):
+        next_level: set[str] = set()
+        for nid in current_level:
+            if direction in ("both", "outgoing"):
+                for neighbor in adj_out.get(nid, []):
+                    if neighbor["id"] not in visited:
+                        visited.add(neighbor["id"])
+                        next_level.add(neighbor["id"])
+                        all_nodes.append(neighbor)
+            if direction in ("both", "incoming"):
+                for neighbor in adj_in.get(nid, []):
+                    if neighbor["id"] not in visited:
+                        visited.add(neighbor["id"])
+                        next_level.add(neighbor["id"])
+                        all_nodes.append(neighbor)
+        current_level = next_level
+        if not current_level:
+            break
+
+    print(json.dumps({"center": node_id, "depth": depth, "nodes": all_nodes},
+                      ensure_ascii=False, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Purpose-driven context compilation
+# ---------------------------------------------------------------------------
+
+CONTEXT_BUDGETS = {
+    #                Claims  Gaps  Failed  Papers  Experiments  Edges  Stale
+    "general":      (2000,  1500, 0,      2000,   0,           1000,  300),
+    "ask":          (2200,  1200, 0,      2200,   0,           1000,  200),
+    "ingest":       (1800,  1000, 0,      2600,   0,           800,   200),
+    "check":        (1500,  1200, 0,      1500,   0,           1200,  400),
+}
+
+
+def _entity_edge_counts(wiki_root: str) -> dict[str, int]:
+    """Count edges per entity node for connectivity-based ranking."""
+    edges = load_edges(wiki_root)
+    counts: dict[str, int] = defaultdict(int)
+    for e in edges:
+        counts[e.get("from", "")] += 1
+        counts[e.get("to", "")] += 1
+    return dict(counts)
+
+
+def compile_context(wiki_root: str, purpose: str,
+                    max_chars: int = 8000) -> None:
+    """Generate purpose-specific compressed context for downstream skills.
+
+    Replaces the old one-size-fits-all rebuild_context_brief with budget
+    allocations tuned per skill category.
+    """
+    root = Path(wiki_root)
+    budgets = CONTEXT_BUDGETS.get(purpose, CONTEXT_BUDGETS["general"])
+    b_claims, b_gaps, b_failed, b_papers, b_experiments, b_edges, b_stale = budgets
+
+    edge_counts = _entity_edge_counts(wiki_root)
+    sections: list[str] = []
+
+    # 1. Claims summary
+    if b_claims > 0:
+        claims_dir = root / "claims"
+        if claims_dir.exists():
+            items: list[tuple[int, str]] = []
+            for f in sorted(claims_dir.glob("*.md")):
+                fm = _parse_frontmatter(f)
+                title = fm.get("title", f.stem)
+                status = fm.get("status", "unknown")
+                confidence = fm.get("confidence", "?")
+                connectivity = edge_counts.get(f"claims/{f.stem}", 0)
+                items.append((connectivity,
+                              f"- [{status}] {title} (conf: {confidence})"))
+            if items:
+                items.sort(key=lambda x: x[0], reverse=True)
+                text = "\n".join(line for _, line in items)[:b_claims]
+                sections.append(f"## Claims ({len(items)} total)\n{text}\n")
+
+    # 2. Gap map snapshot
+    if b_gaps > 0:
+        gap_path = root / DERIVED_DIR / "open_questions.md"
+        if gap_path.exists():
+            gap_text = gap_path.read_text(encoding="utf-8")
+            body_lines = [l for l in gap_text.split("\n")
+                          if not l.startswith("#") and l.strip()]
+            body = "\n".join(body_lines)
+            if body.strip():
+                sections.append(f"## Open Gaps\n{body[:b_gaps]}\n")
+
+    # 3. Paper summaries
+    if b_papers > 0:
+        papers_dir = root / "papers"
+        if papers_dir.exists():
+            items2: list[tuple[int, str]] = []
+            for f in sorted(papers_dir.glob("*.md")):
+                fm = _parse_frontmatter(f)
+                title = fm.get("title", f.stem)
+                importance = fm.get("importance", "?")
+                domain = fm.get("domain", "")
+                connectivity = edge_counts.get(f"papers/{f.stem}", 0)
+                line = f"- [{importance}] {title}"
+                if domain:
+                    line += f" ({domain})"
+                items2.append((connectivity, line))
+            if items2:
+                items2.sort(key=lambda x: x[0], reverse=True)
+                text = "\n".join(line for _, line in items2[:15])[:b_papers]
+                sections.append(f"## Papers ({len(items2)} total)\n{text}\n")
+
+    # 4. Recent edges
+    if b_edges > 0:
+        edges = load_edges(wiki_root)
+        if edges:
+            chain_lines = [f"  {e['from']} --{e['type']}--> {e['to']}"
+                           for e in edges[-25:]]
+            text = "\n".join(chain_lines)[:b_edges]
+            sections.append(f"## Recent Relationships ({len(edges)} total)\n{text}\n")
+
+    # 5. Stale entities
+    if b_stale > 0:
+        from datetime import timedelta
+        cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+        stale_lines: list[str] = []
+        for etype in ENTITY_DIRS:
+            edir = root / etype
+            if not edir.exists():
+                continue
+            for f in sorted(edir.glob("*.md")):
+                fm = _parse_frontmatter(f)
+                date_str = (fm.get("date_updated") or fm.get("date_added")
+                            or fm.get("date_proposed") or "")
+                if isinstance(date_str, str) and date_str:
+                    try:
+                        d = datetime.strptime(date_str, "%Y-%m-%d").replace(
+                            tzinfo=timezone.utc)
+                        if d < cutoff:
+                            stale_lines.append(
+                                f"- {etype}/{f.stem} (last: {date_str})")
+                    except ValueError:
+                        pass
+        if stale_lines:
+            text = "\n".join(stale_lines[:10])[:b_stale]
+            sections.append(f"## Stale Entities\n{text}\n")
+
+    # Assemble within budget
+    header = (f"# Query Pack ({purpose})\n\n"
+              f"_Auto-generated compressed context. Do not edit._\n\n")
+    pack = header
+    for s in sections:
+        if len(pack) + len(s) <= max_chars:
+            pack += s
+        else:
+            remaining = max_chars - len(pack) - 25
+            if remaining > 100:
+                pack += s[:remaining] + "\n...(truncated)\n"
+            break
+
+    pack_path = root / DERIVED_DIR / "context_brief.md"
+    pack_path.parent.mkdir(parents=True, exist_ok=True)
+    pack_path.write_text(pack, encoding="utf-8")
+    print(json.dumps({"status": "ok", "purpose": purpose, "chars": len(pack)}))
+
+
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+
+def get_stats(wiki_root: str, as_json: bool = False) -> dict:
+    """Collect and print wiki statistics."""
+    root = Path(wiki_root)
+
+    def count_md(subdir: str) -> int:
+        d = root / subdir
+        return len(list(d.glob("*.md"))) if d.exists() else 0
+
+    def count_by_field(subdir: str, field: str, value: str) -> int:
+        d = root / subdir
+        if not d.exists():
+            return 0
+        count = 0
+        for f in d.glob("*.md"):
+            fm = _parse_frontmatter(f)
+            if fm.get(field) == value:
+                count += 1
+        return count
+
+    stats = {
+        "papers": count_md("papers"),
+        "concepts": count_md("concepts"),
+        "topics": count_md("topics"),
+        "people": count_md("people"),
+        "claims": count_md("claims"),
+        "claims_supported": count_by_field("claims", "status", "supported"),
+        "claims_challenged": count_by_field("claims", "status", "challenged"),
+        "edges": len(load_edges(wiki_root)),
+    }
+
+    if as_json:
+        print(json.dumps(stats, indent=2))
+    else:
+        print("SurveyWiki Stats")
+        print(f"  Papers:      {stats['papers']}")
+        print(f"  Concepts:    {stats['concepts']}")
+        print(f"  Topics:      {stats['topics']}")
+        print(f"  People:      {stats['people']}")
+        print(f"  Claims:      {stats['claims']} "
+              f"({stats['claims_supported']} supported, {stats['claims_challenged']} challenged)")
+        print(f"  Edges:       {stats['edges']}")
+
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# Maturity assessment
+# ---------------------------------------------------------------------------
+
+MATURITY_WARM = {"papers": 5, "claims": 10}
+MATURITY_HOT = {"papers": 20, "claims": 30, "edges": 40}
+
+
+def get_maturity(wiki_root: str, as_json: bool = False) -> dict:
+    """Assess wiki maturity level (cold/warm/hot) and related metrics."""
+    root = Path(wiki_root)
+
+    # Collect stats silently (suppress get_stats output).
+    import io as _io
+    _old_stdout = sys.stdout
+    sys.stdout = _io.StringIO()
+    try:
+        stats = get_stats(wiki_root, as_json=True)
+    finally:
+        sys.stdout = _old_stdout
+
+    # Total entities across all dirs
+    total_entities = sum(
+        stats.get(k, 0) for k in
+        ("papers", "concepts", "topics", "people", "claims")
+    )
+
+    # Graph density: edges / max(1, N*(N-1))
+    n_edges = stats["edges"]
+    max_possible = max(1, total_entities * (total_entities - 1))
+    graph_density = round(min(1.0, n_edges / max_possible), 4)
+
+    # Coverage score: weighted sum, capped at 1.0
+    coverage_score = round(min(1.0, (
+        stats["papers"] / 20 * 0.3
+        + stats["claims"] / 30 * 0.4
+        + n_edges / 40 * 0.3
+    )), 4)
+
+    # Determine level
+    papers = stats["papers"]
+    claims = stats["claims"]
+    if (papers >= MATURITY_HOT["papers"]
+            and claims >= MATURITY_HOT["claims"]
+            and n_edges >= MATURITY_HOT["edges"]):
+        level = "hot"
+    elif (papers >= MATURITY_WARM["papers"]
+          and claims >= MATURITY_WARM["claims"]):
+        level = "warm"
+    else:
+        level = "cold"
+
+    result = {
+        "level": level,
+        "papers": papers,
+        "claims": claims,
+        "edges": n_edges,
+        "graph_density": graph_density,
+        "coverage_score": coverage_score,
+    }
+
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Wiki Maturity: {level}")
+        if level == "cold":
+            print(f"  Papers: {papers}/{MATURITY_WARM['papers']}"
+                  f" (need {MATURITY_WARM['papers']} for warm)")
+            print(f"  Claims: {claims}/{MATURITY_WARM['claims']}"
+                  f" (need {MATURITY_WARM['claims']} for warm)")
+        elif level == "warm":
+            print(f"  Papers: {papers}/{MATURITY_HOT['papers']}"
+                  f" (need {MATURITY_HOT['papers']} for hot)")
+            print(f"  Claims: {claims}/{MATURITY_HOT['claims']}"
+                  f" (need {MATURITY_HOT['claims']} for hot)")
+            print(f"  Edges:  {n_edges}/{MATURITY_HOT['edges']}"
+                  f" (need {MATURITY_HOT['edges']} for hot)")
+        else:
+            print(f"  Papers: {papers} | Claims: {claims} | Edges: {n_edges}")
+        print(f"  Coverage: {int(coverage_score * 100)}%")
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle: transition
+# ---------------------------------------------------------------------------
+
+TRANSITIONS: dict[str, dict[str, list[str]]] = {
+    "claims": {
+        "proposed": ["weakly_supported", "challenged"],
+        "weakly_supported": ["supported", "challenged", "deprecated"],
+        "supported": ["challenged", "deprecated"],
+        "challenged": ["weakly_supported", "supported", "deprecated"],
+    },
+}
+
+# Fields auto-set on transition
+AUTO_FIELDS: dict[tuple[str, str], dict[str, str]] = {
+}
+
+
+def transition(path: str, new_status: str, reason: str = "") -> None:
+    """Enforce lifecycle state transitions with validation."""
+    p = Path(path)
+    if not p.exists():
+        print(json.dumps({"status": "error", "message": f"File not found: {path}"}))
+        sys.exit(1)
+
+    # Determine entity type from path
+    entity_type = p.parent.name
+    if entity_type not in TRANSITIONS:
+        print(json.dumps({"status": "error",
+                          "message": f"No lifecycle rules for entity type '{entity_type}'"}))
+        sys.exit(1)
+
+    fm = _parse_frontmatter(p)
+    current_status = fm.get("status", "")
+    rules = TRANSITIONS[entity_type]
+
+    if current_status not in rules:
+        print(json.dumps({"status": "error",
+                          "message": f"Current status '{current_status}' is terminal or unknown"}))
+        sys.exit(1)
+
+    allowed = rules[current_status]
+    if new_status not in allowed:
+        print(json.dumps({
+            "status": "error",
+            "message": f"Invalid: {current_status} -> {new_status}. "
+                       f"Allowed: {allowed}",
+        }))
+        sys.exit(1)
+
+    # Precondition checks
+    if entity_type == "claims" and new_status == "supported":
+        evidence = fm.get("evidence", [])
+        has_strong = any(isinstance(e, dict) and e.get("strength") == "strong"
+                         for e in (evidence if isinstance(evidence, list) else []))
+        if not has_strong:
+            print(json.dumps({"status": "error",
+                              "message": "Must have at least one 'strong' evidence "
+                                         "to transition to supported"}))
+            sys.exit(1)
+
+    # Apply transition
+    content = p.read_text(encoding="utf-8")
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    content, _, _ = _update_frontmatter_field(content, "status", new_status)
+
+    # Auto-set related fields
+    auto_set: list[str] = []
+    auto_key = (entity_type, new_status)
+    if auto_key in AUTO_FIELDS:
+        for field, val in AUTO_FIELDS[auto_key].items():
+            actual_val = today if val == "_today_" else val
+            try:
+                content, _, _ = _update_frontmatter_field(content, field, actual_val)
+                auto_set.append(field)
+            except ValueError:
+                pass  # Field doesn't exist, skip
+
+    # Atomic write
+    tmp = p.with_suffix(".tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        tmp.rename(p)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+    result: dict = {
+        "status": "ok",
+        "entity": f"{entity_type}/{p.stem}",
+        "old_status": current_status,
+        "new_status": new_status,
+    }
+    if auto_set:
+        result["auto_set"] = auto_set
+    print(json.dumps(result, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------------------
+# Batch edge creation
+# ---------------------------------------------------------------------------
+
+def batch_edges(wiki_root: str) -> None:
+    """Create multiple edges from a JSON array on stdin."""
+    try:
+        data = json.loads(sys.stdin.read())
+    except json.JSONDecodeError as e:
+        print(json.dumps({"status": "error", "message": f"Invalid JSON: {e}"}))
+        sys.exit(1)
+
+    if not isinstance(data, list):
+        print(json.dumps({"status": "error", "message": "Expected JSON array"}))
+        sys.exit(1)
+
+    edges_path = Path(wiki_root) / DERIVED_DIR / "edges.jsonl"
+    edges_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Load existing edges for dedup
+    existing: set[tuple[str, str, str]] = set()
+    if edges_path.exists():
+        for line in edges_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+                existing.add((e.get("from", ""), e.get("to", ""), e.get("type", "")))
+            except json.JSONDecodeError:
+                continue
+
+    added = 0
+    existed = 0
+    warnings: list[str] = []
+    root = Path(wiki_root)
+
+    new_lines: list[str] = []
+    for item in data:
+        from_id = item.get("from", "")
+        to_id = item.get("to", "")
+        edge_type = item.get("type", "")
+        evidence = item.get("evidence", "")
+
+        if edge_type not in VALID_EDGE_TYPES:
+            warnings.append(f"Unknown edge type '{edge_type}' for {from_id} -> {to_id}")
+            continue
+
+        triple = (from_id, to_id, edge_type)
+        if triple in existing:
+            existed += 1
+            continue
+
+        # Entity validation
+        for node_id in (from_id, to_id):
+            if "/" in node_id:
+                entity_path = root / f"{node_id}.md"
+                if not entity_path.exists():
+                    warnings.append(f"{node_id}.md not found")
+
+        edge = {
+            "from": from_id,
+            "to": to_id,
+            "type": edge_type,
+            "evidence": evidence,
+            "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        }
+        new_lines.append(json.dumps(edge, ensure_ascii=False))
+        existing.add(triple)
+        added += 1
+
+    if new_lines:
+        with open(edges_path, "a", encoding="utf-8") as f:
+            for line in new_lines:
+                f.write(line + "\n")
+
+    print(json.dumps({"status": "ok", "added": added, "existed": existed,
+                       "warnings": warnings}, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------------------
+# Rebuild index.md
+# ---------------------------------------------------------------------------
+
+def rebuild_index(wiki_root: str) -> None:
+    """Regenerate index.md by scanning all entity directories."""
+    root = Path(wiki_root)
+    counts: dict[str, int] = {}
+
+    sections: list[str] = []
+    for entity_type in ENTITY_DIRS:
+        entity_dir = root / entity_type
+        if not entity_dir.exists():
+            counts[entity_type] = 0
+            sections.append(f"{entity_type}:\n")
+            continue
+
+        entries: list[str] = []
+        for f in sorted(entity_dir.glob("*.md")):
+            fm = _parse_frontmatter(f)
+            slug = f.stem
+            line_parts = [f"  - slug: {slug}"]
+
+            # Include key fields per entity type
+            if "title" in fm:
+                title = fm["title"]
+                line_parts.append(f'    title: "{title}"')
+            if "tags" in fm and fm["tags"]:
+                tags = fm["tags"]
+                if isinstance(tags, list):
+                    line_parts.append(f"    tags: [{', '.join(str(t) for t in tags)}]")
+            if "status" in fm:
+                line_parts.append(f"    status: {fm['status']}")
+            if "importance" in fm:
+                line_parts.append(f"    importance: {fm['importance']}")
+            if "confidence" in fm:
+                line_parts.append(f"    confidence: {fm['confidence']}")
+            if "domain" in fm:
+                line_parts.append(f"    domain: {fm['domain']}")
+            if "target_claim" in fm:
+                line_parts.append(f"    target_claim: {fm['target_claim']}")
+            if "priority" in fm:
+                line_parts.append(f"    priority: {fm['priority']}")
+            if "affiliation" in fm:
+                line_parts.append(f'    affiliation: "{fm["affiliation"]}"')
+            if "maturity" in fm:
+                line_parts.append(f"    maturity: {fm['maturity']}")
+
+            entries.append("\n".join(line_parts))
+
+        counts[entity_type] = len(entries)
+        if entries:
+            sections.append(f"{entity_type}:\n" + "\n".join(entries) + "\n")
+        else:
+            sections.append(f"{entity_type}:\n")
+
+    content = "# Wiki Index\n\n" + "\n".join(sections)
+    index_path = root / "index.md"
+    index_path.write_text(content, encoding="utf-8")
+
+    print(json.dumps({"status": "ok", "entities": counts}, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------------------
+# Topic backfill (post-merge sweep for /init INIT MODE)
+# ---------------------------------------------------------------------------
+
+def topic_backfill(wiki_root: str) -> None:
+    """Append matching papers to each topic's seminal_works / SOTA tracker.
+
+    Re-implements the deterministic half of /ingest Step 5 Part B in a
+    post-merge sweep. /init's INIT MODE tells subagents to skip topic updates
+    so parallel ingest doesn't conflict on shared topic files; this command
+    is what finally repairs them after Phase B merges complete.
+
+    Matching rule (matches /ingest Part B):
+      - paper.tags ∩ topic.tags must be non-empty (or paper.domain in topic.tags)
+      - importance >= 4 → append `- [[paper-slug]]` to ## Seminal works
+      - importance < 4  → append `- [[paper-slug]]` to ## SOTA tracker
+      - existing entries are detected and skipped (idempotent)
+
+    NOT handled here (deferred to a later /ingest or /edit pass):
+      - topic.key_people backfill (requires "is the author a key figure"
+        judgment, which is fuzzy and not safe to automate)
+      - topic.tags inference (topics that have no tags get no matches)
+
+    Idempotent: re-running on a wiki that's already backfilled is a no-op.
+    """
+    root = Path(wiki_root)
+    topics_dir = root / "topics"
+    papers_dir = root / "papers"
+
+    if not topics_dir.exists() or not papers_dir.exists():
+        print(json.dumps({
+            "status": "ok",
+            "topics_scanned": 0,
+            "topics_matched": 0,
+            "lines_added": 0,
+            "lines_skipped_existing": 0,
+            "per_topic": {},
+            "note": "topics/ or papers/ missing",
+        }))
+        return
+
+    def _as_str_set(val) -> set[str]:
+        if not val:
+            return set()
+        if isinstance(val, str):
+            return {val.strip().lower()} if val.strip() else set()
+        if isinstance(val, list):
+            return {str(t).strip().lower() for t in val if str(t).strip()}
+        return set()
+
+    # Pre-load all paper frontmatter once
+    papers: list[dict] = []
+    for p in sorted(papers_dir.glob("*.md")):
+        fm = _parse_frontmatter(p)
+        slug = p.stem
+        tags = _as_str_set(fm.get("tags"))
+        domain = str(fm.get("domain", "")).strip().lower()
+        if domain:
+            tags.add(domain)
+        try:
+            importance = int(str(fm.get("importance", "3")).strip())
+        except (TypeError, ValueError):
+            importance = 3
+        papers.append({"slug": slug, "tags": tags, "importance": importance})
+
+    added = 0
+    skipped_existing = 0
+    matched_topics = 0
+    per_topic: dict[str, dict[str, int]] = {}
+
+    for tpath in sorted(topics_dir.glob("*.md")):
+        topic_slug = tpath.stem
+        tfm = _parse_frontmatter(tpath)
+        ttags = _as_str_set(tfm.get("tags"))
+        if not ttags:
+            per_topic[topic_slug] = {"added": 0, "skipped": 0,
+                                      "note": "topic has no tags"}
+            continue
+
+        seminal: list[str] = []
+        sota: list[str] = []
+        for paper in papers:
+            if not (ttags & paper["tags"]):
+                continue
+            link = f"- [[{paper['slug']}]]"
+            if paper["importance"] >= 4:
+                seminal.append(link)
+            else:
+                sota.append(link)
+
+        if not seminal and not sota:
+            per_topic[topic_slug] = {"added": 0, "skipped": 0}
+            continue
+
+        matched_topics += 1
+        t_added, t_skipped = 0, 0
+        if seminal:
+            a, s = _append_lines_to_section(tpath, "## Seminal works", seminal)
+            t_added += a
+            t_skipped += s
+        if sota:
+            a, s = _append_lines_to_section(tpath, "## SOTA tracker", sota)
+            t_added += a
+            t_skipped += s
+
+        added += t_added
+        skipped_existing += t_skipped
+        per_topic[topic_slug] = {"added": t_added, "skipped": t_skipped}
+
+    print(json.dumps({
+        "status": "ok",
+        "topics_scanned": len(per_topic),
+        "topics_matched": matched_topics,
+        "lines_added": added,
+        "lines_skipped_existing": skipped_existing,
+        "per_topic": per_topic,
+    }, ensure_ascii=False))
+
+
+def _find_section_heading(content: str, heading: str) -> int:
+    """Locate an exact markdown heading in `content`.
+
+    Returns the offset of the leading newline of the matched heading line, or
+    -1 if not found. The match must be exact: the character following
+    `heading` has to be `\\n`, `\\r`, or end-of-string. This rejects prefix
+    collisions like `## Seminal works (extended)` matching `## Seminal works`,
+    which would otherwise let the caller insert text inside another heading.
+    """
+    needle = f"\n{heading}"
+    start = 0
+    while True:
+        idx = content.find(needle, start)
+        if idx == -1:
+            return -1
+        end_of_match = idx + len(needle)
+        if end_of_match == len(content) or content[end_of_match] in "\n\r":
+            return idx
+        start = idx + 1
+
+
+def _append_lines_to_section(fpath: Path, heading: str,
+                              lines: list[str]) -> tuple[int, int]:
+    """Append lines under a markdown heading. Returns (added, skipped).
+
+    - Idempotent: re-appending an already-present line in the same section
+      returns it as `skipped`, not `added`.
+    - Dedup is **section-scoped** in both branches (existing section AND
+      newly-created section). The previous version dedup'd the
+      missing-section path against the entire file, which silently dropped
+      lines that happened to appear in unrelated prose like ## Overview.
+    - Heading match is exact (see `_find_section_heading`) to prevent
+      `## Seminal works (extended)` collisions corrupting the file.
+    - Inserts new lines immediately after the heading (and any blank lines
+      that follow it), before existing content.
+    """
+    content = fpath.read_text(encoding="utf-8")
+    section_start = _find_section_heading(content, heading)
+
+    if section_start == -1:
+        # Section missing — create it at EOF. The new section starts empty,
+        # so dedup is unnecessary; just append all requested lines.
+        body = "\n".join(lines)
+        content = content.rstrip() + f"\n\n{heading}\n\n{body}\n"
+        fpath.write_text(content, encoding="utf-8")
+        return (len(lines), 0)
+
+    # Slice that belongs to this section (up to next ## heading or EOF).
+    body_start = section_start + 1 + len(heading)
+    rest = content[body_start:]
+    next_section = re.search(r"\n## ", rest)
+    section_end = body_start + (next_section.start() if next_section else len(rest))
+    section_text = content[body_start:section_end]
+
+    new_lines = [l for l in lines if l.strip() not in section_text]
+    skipped = len(lines) - len(new_lines)
+    if not new_lines:
+        return (0, skipped)
+
+    # Insert immediately after the heading line + any blank lines following it.
+    insert_pos = body_start
+    while insert_pos < section_end and content[insert_pos] == "\n":
+        insert_pos += 1
+
+    insertion = "\n".join(new_lines) + "\n"
+    new_content = content[:insert_pos] + insertion + content[insert_pos:]
+    fpath.write_text(new_content, encoding="utf-8")
+    return (len(new_lines), skipped)
+
+
+# ---------------------------------------------------------------------------
+# Audit log
+# ---------------------------------------------------------------------------
+
+def append_log(wiki_root: str, message: str) -> None:
+    """Append a timestamped entry to log.md.
+
+    Format matches product CLAUDE.md spec:
+      ## [YYYY-MM-DD] skill | action | details
+    """
+    log_path = Path(wiki_root) / "log.md"
+    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    entry = f"## [{date_str}] {message}\n"
+
+    if log_path.exists():
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(entry)
+    else:
+        log_path.write_text(f"# SurveyWiki Log\n\n{entry}", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Frontmatter engine (parse / serialize / update)
+# ---------------------------------------------------------------------------
+
+def _parse_scalar(val: str):
+    """Parse a YAML scalar value to Python type."""
+    if not val:
+        return ""
+    # Strip quotes
+    if len(val) >= 2 and val[0] in ('"', "'") and val[-1] == val[0]:
+        return val[1:-1]
+    # Inline list: [a, b, c]
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1]
+        if not inner.strip():
+            return []
+        return [x.strip().strip('"').strip("'") for x in inner.split(",") if x.strip()]
+    # Boolean
+    if val.lower() in ("true", "yes"):
+        return True
+    if val.lower() in ("false", "no"):
+        return False
+    # Float (must check before int — "0.5" has digits but also a dot)
+    if re.match(r"^-?\d+\.\d+$", val):
+        return float(val)
+    # Integer
+    if re.match(r"^-?\d+$", val):
+        return int(val)
+    return val
+
+
+def _parse_frontmatter(path: Path) -> dict:
+    """Extract YAML frontmatter as a dict.
+
+    Handles:
+      - Simple scalars: ``key: value``
+      - Inline lists: ``tags: [a, b, c]``
+      - Block lists: ``tags:\\n  - a\\n  - b``
+      - Nested dicts: ``setup:\\n  model: gpt-4\\n  dataset: mmlu``
+      - List of dicts (evidence format)::
+
+            evidence:
+              - source: paper-slug
+                type: supports
+                strength: moderate
+    """
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}
+
+    m = FRONTMATTER_RE.match(content)
+    if not m:
+        return {}
+
+    return _parse_yaml_block(m.group(1))
+
+
+def _parse_yaml_block(text: str) -> dict:
+    """Parse a block of YAML text into a dict (no PyYAML dependency)."""
+    fm: dict = {}
+    lines = text.split("\n")
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+
+        # Skip empty lines and comments
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+
+        # Must be a top-level key: value
+        if ":" not in stripped:
+            i += 1
+            continue
+
+        # Only process lines that start at column 0 (top-level keys)
+        if line[0] == " ":
+            i += 1
+            continue
+
+        key, _, val = stripped.partition(":")
+        key = key.strip()
+        val = val.strip()
+
+        if val:
+            # Inline value
+            fm[key] = _parse_scalar(val)
+            i += 1
+        else:
+            # Block value: peek at subsequent indented lines
+            block_lines: list[str] = []
+            i += 1
+            while i < len(lines):
+                next_line = lines[i]
+                # Stop at non-indented line (next top-level key or ---)
+                if next_line and not next_line[0].isspace():
+                    break
+                block_lines.append(next_line)
+                i += 1
+
+            fm[key] = _parse_block_value(block_lines)
+
+    return fm
+
+
+def _parse_block_value(lines: list[str]) -> list | dict | str:
+    """Parse indented lines that follow a key with no inline value.
+
+    Returns a list (if lines start with ``- ``), a dict (if lines are
+    ``key: value``), or an empty string if no content.
+    """
+    # Filter to non-empty lines
+    content_lines = [l for l in lines if l.strip()]
+    if not content_lines:
+        return ""
+
+    first = content_lines[0].strip()
+
+    # Block list (starts with "- ")
+    if first.startswith("- "):
+        return _parse_block_list(lines)
+
+    # Nested dict (indented key: value pairs)
+    if ":" in first:
+        result: dict = {}
+        for line in content_lines:
+            s = line.strip()
+            if ":" in s:
+                k, _, v = s.partition(":")
+                result[k.strip()] = _parse_scalar(v.strip())
+        return result
+
+    return ""
+
+
+def _parse_block_list(lines: list[str]) -> list:
+    """Parse a YAML block list, handling both simple items and list-of-dicts."""
+    items: list = []
+    current_dict: dict | None = None
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        if stripped.startswith("- "):
+            # New list item — flush previous dict if any
+            if current_dict is not None:
+                items.append(current_dict)
+                current_dict = None
+
+            item_content = stripped[2:].strip()
+
+            if ":" in item_content:
+                # Dict item start: "- source: paper-slug"
+                current_dict = {}
+                k, _, v = item_content.partition(":")
+                current_dict[k.strip()] = _parse_scalar(v.strip())
+            else:
+                # Simple item: "- value"
+                items.append(_parse_scalar(item_content))
+
+        elif current_dict is not None and ":" in stripped:
+            # Continuation of a dict item (indented key: value)
+            k, _, v = stripped.partition(":")
+            current_dict[k.strip()] = _parse_scalar(v.strip())
+
+    # Flush last dict
+    if current_dict is not None:
+        items.append(current_dict)
+
+    return items
+
+
+def _serialize_frontmatter(fm: dict) -> str:
+    """Serialize a dict back to YAML frontmatter string (between --- markers).
+
+    Handles scalars, inline lists, block lists-of-dicts, and nested dicts.
+    """
+    lines: list[str] = []
+
+    for key, val in fm.items():
+        if val is None or val == "":
+            lines.append(f"{key}: \"\"")
+        elif isinstance(val, bool):
+            lines.append(f"{key}: {'true' if val else 'false'}")
+        elif isinstance(val, (int, float)):
+            lines.append(f"{key}: {val}")
+        elif isinstance(val, str):
+            # Quote strings that contain special chars
+            if any(c in val for c in ":#{}[]&*!|>',\""):
+                lines.append(f'{key}: "{val}"')
+            else:
+                lines.append(f"{key}: {val}")
+        elif isinstance(val, list):
+            if not val:
+                lines.append(f"{key}: []")
+            elif all(isinstance(x, (str, int, float, bool)) for x in val):
+                # Short inline list for simple items
+                formatted = ", ".join(
+                    f'"{x}"' if isinstance(x, str) and any(c in x for c in ":#,[]") else str(x)
+                    for x in val
+                )
+                lines.append(f"{key}: [{formatted}]")
+            else:
+                # List of dicts — block form
+                lines.append(f"{key}:")
+                for item in val:
+                    if isinstance(item, dict):
+                        first = True
+                        for dk, dv in item.items():
+                            prefix = "  - " if first else "    "
+                            first = False
+                            if isinstance(dv, str) and any(c in dv for c in ":#{}[]"):
+                                lines.append(f'{prefix}{dk}: "{dv}"')
+                            else:
+                                lines.append(f"{prefix}{dk}: {dv}")
+                    else:
+                        lines.append(f"  - {item}")
+        elif isinstance(val, dict):
+            lines.append(f"{key}:")
+            for dk, dv in val.items():
+                if isinstance(dv, str) and any(c in dv for c in ":#{}[]"):
+                    lines.append(f'  {dk}: "{dv}"')
+                else:
+                    lines.append(f"  {dk}: {dv}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _update_frontmatter_field(content: str, field: str, value,
+                               append: bool = False) -> tuple[str, str, str]:
+    """Update a single field in a file's frontmatter text.
+
+    Returns ``(new_content, old_value_str, new_value_str)``.
+    Raises ``ValueError`` if frontmatter or field not found.
+    """
+    m = FRONTMATTER_RE.match(content)
+    if not m:
+        raise ValueError("No frontmatter found")
+
+    fm_text = m.group(1)
+    after_fm = content[m.end():]
+
+    # Parse existing frontmatter
+    fm = _parse_yaml_block(fm_text)
+
+    if field not in fm and not append:
+        raise ValueError(f"Field '{field}' not found in frontmatter")
+
+    old_val = fm.get(field, "")
+    old_str = json.dumps(old_val, ensure_ascii=False) if not isinstance(old_val, str) else old_val
+
+    if append:
+        # Append to list field
+        existing = fm.get(field, [])
+        if isinstance(existing, list):
+            if value not in existing:
+                existing.append(value)
+        elif isinstance(existing, str) and existing:
+            existing = [existing, value]
+        else:
+            existing = [value]
+        fm[field] = existing
+    else:
+        fm[field] = value
+
+    new_val = fm[field]
+    new_str = json.dumps(new_val, ensure_ascii=False) if not isinstance(new_val, str) else new_val
+
+    # Rebuild file
+    new_fm_text = _serialize_frontmatter(fm)
+    new_content = f"---\n{new_fm_text}---{after_fm}"
+
+    return new_content, old_str, new_str
+
+
+# ---------------------------------------------------------------------------
+# Frontmatter CLI commands
+# ---------------------------------------------------------------------------
+
+def read_meta(path: str, field: str | None = None) -> None:
+    """Read frontmatter from a wiki page, output as JSON."""
+    p = Path(path)
+    if not p.exists():
+        print(json.dumps({"status": "error", "message": f"File not found: {path}"}))
+        sys.exit(1)
+
+    fm = _parse_frontmatter(p)
+    if not fm:
+        print(json.dumps({"status": "error", "message": "No frontmatter found"}))
+        sys.exit(1)
+
+    if field is None:
+        print(json.dumps(fm, ensure_ascii=False, indent=2))
+    else:
+        if field not in fm:
+            print(json.dumps({"status": "error",
+                              "message": f"Field '{field}' not in frontmatter"}))
+            sys.exit(1)
+        val = fm[field]
+        print(json.dumps(val, ensure_ascii=False))
+
+
+def set_meta(path: str, field: str, value: str, append: bool = False) -> None:
+    """Set a frontmatter field value in a wiki page."""
+    p = Path(path)
+    if not p.exists():
+        print(json.dumps({"status": "error", "message": f"File not found: {path}"}))
+        sys.exit(1)
+
+    content = p.read_text(encoding="utf-8")
+
+    # Parse the value string into appropriate Python type
+    parsed_value = _parse_scalar(value)
+
+    try:
+        if append:
+            # For append, value is always treated as a string to add to a list
+            new_content, old_str, new_str = _update_frontmatter_field(
+                content, field, value, append=True)
+        else:
+            new_content, old_str, new_str = _update_frontmatter_field(
+                content, field, parsed_value, append=False)
+    except ValueError as e:
+        print(json.dumps({"status": "error", "message": str(e)}))
+        sys.exit(1)
+
+    # Atomic write via temp file + rename
+    tmp = p.with_suffix(".tmp")
+    try:
+        tmp.write_text(new_content, encoding="utf-8")
+        tmp.rename(p)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+    result = {"status": "ok", "field": field, "old": old_str, "new": new_str}
+    if append:
+        result["action"] = "append"
+    print(json.dumps(result, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+# Checkpoint management (for resumable batch operations)
+# ---------------------------------------------------------------------------
+
+def _checkpoint_path(wiki_root: str, task_id: str) -> Path:
+    return Path(wiki_root) / ".checkpoints" / f"{task_id}.json"
+
+
+def _checkpoint_read(wiki_root: str, task_id: str, strict: bool = False) -> dict:
+    """Load a checkpoint file and normalize it to the current schema.
+
+    Backward-compat: old checkpoints written before the `metadata` field existed
+    load cleanly — the missing key is filled with an empty dict on next write.
+
+    strict=False (default, used by writers like checkpoint_save / checkpoint_set_meta):
+        Corrupt files are silently treated as empty so the next write repairs them.
+        A non-dict top-level JSON (e.g. `[]` or `"null"`) is also ignored.
+    strict=True (used by checkpoint_load):
+        Re-raises json.JSONDecodeError and raises ValueError on non-dict top-level JSON.
+        Lets checkpoint_load surface an explicit corruption report to the caller.
+    """
+    cp_file = _checkpoint_path(wiki_root, task_id)
+    data = {"task_id": task_id, "completed": [], "failed": [], "metadata": {}}
+    _PARSE_FAILED = object()  # sentinel: distinguishes parse-failed from parsed-to-None
+    if cp_file.exists():
+        try:
+            loaded = json.loads(cp_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            if strict:
+                raise
+            loaded = _PARSE_FAILED
+        if isinstance(loaded, dict):
+            data.update(loaded)
+        elif loaded is not _PARSE_FAILED and strict:
+            # loaded parsed successfully but is not a dict (e.g. null, [], "str", 42)
+            raise ValueError("checkpoint top-level JSON is not an object")
+    data.setdefault("completed", [])
+    data.setdefault("failed", [])
+    data.setdefault("metadata", {})
+    if not isinstance(data["metadata"], dict):
+        data["metadata"] = {}
+    return data
+
+
+def _checkpoint_write(wiki_root: str, task_id: str, data: dict) -> None:
+    cp_dir = Path(wiki_root) / ".checkpoints"
+    cp_dir.mkdir(parents=True, exist_ok=True)
+    cp_file = cp_dir / f"{task_id}.json"
+    cp_file.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def checkpoint_save(wiki_root: str, task_id: str, item: str,
+                    status: str = "completed") -> None:
+    """Record an item as completed/failed in a checkpoint file."""
+    data = _checkpoint_read(wiki_root, task_id)
+
+    target_list = "completed" if status == "completed" else "failed"
+    if item not in data[target_list]:
+        data[target_list].append(item)
+
+    _checkpoint_write(wiki_root, task_id, data)
+    print(json.dumps({"status": "ok", "task_id": task_id,
+                      "item": item, "item_status": status}))
+
+
+def checkpoint_set_meta(wiki_root: str, task_id: str, key: str, value: str) -> None:
+    """Persist a key/value pair in the checkpoint's metadata dict.
+
+    Creates the checkpoint file if it does not exist. Preserves the existing
+    completed/failed lists. Designed for small pieces of cross-step state
+    like the `/init` stash ref that must survive an interrupted run.
+    """
+    data = _checkpoint_read(wiki_root, task_id)
+    data["metadata"][key] = value
+    _checkpoint_write(wiki_root, task_id, data)
+    print(json.dumps({"status": "ok", "task_id": task_id,
+                      "key": key, "value": value}))
+
+
+def checkpoint_get_meta(wiki_root: str, task_id: str, key: str = "") -> None:
+    """Read a metadata value (by key) or the whole metadata dict (if key is empty).
+
+    - With a key: prints the raw value (empty string if missing). Exit code 0 either way.
+    - Without a key: prints the metadata dict as JSON.
+    Useful for bash capture via `$(...)` — a missing key prints nothing, so
+    callers can safely `[ -n "$x" ]` to check.
+    """
+    data = _checkpoint_read(wiki_root, task_id)
+    meta = data.get("metadata", {})
+    if key:
+        value = meta.get(key, "")
+        # Print a raw value (no JSON wrapping) so shell capture is clean.
+        print(value)
+    else:
+        print(json.dumps(meta, ensure_ascii=False))
+
+
+def checkpoint_load(wiki_root: str, task_id: str) -> None:
+    """Load checkpoint state for a task. Returns JSON with completed/failed/metadata.
+
+    A missing file reports `exists: false` with empty lists/dict.
+    A corrupt or non-dict file reports `exists: false` with `error: "corrupt checkpoint"`
+    — the writers (checkpoint_save / checkpoint_set_meta) will silently repair it on
+    the next write, but the read path surfaces the corruption so tooling can flag it.
+    """
+    cp_file = _checkpoint_path(wiki_root, task_id)
+
+    if not cp_file.exists():
+        print(json.dumps({"task_id": task_id, "completed": [], "failed": [],
+                          "metadata": {}, "exists": False}))
+        return
+
+    try:
+        data = _checkpoint_read(wiki_root, task_id, strict=True)
+    except (json.JSONDecodeError, ValueError):
+        print(json.dumps({"task_id": task_id, "completed": [], "failed": [],
+                          "metadata": {}, "exists": False,
+                          "error": "corrupt checkpoint"}))
+        return
+
+    data["exists"] = True
+    print(json.dumps(data))
+
+
+def checkpoint_clear(wiki_root: str, task_id: str) -> None:
+    """Remove a checkpoint file."""
+    root = Path(wiki_root)
+    cp_file = root / ".checkpoints" / f"{task_id}.json"
+    if cp_file.exists():
+        cp_file.unlink()
+    print(json.dumps({"status": "ok", "task_id": task_id, "cleared": True}))
+
+
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="SurveyWiki — core graph operations and utilities")
+    sub = parser.add_subparsers(dest="command")
+
+    # init
+    p = sub.add_parser("init", help="Initialize wiki directory structure")
+    p.add_argument("wiki_root", help="Path to wiki/ directory")
+
+    # slug
+    p = sub.add_parser("slug", help="Generate kebab-case slug from title")
+    p.add_argument("title", help="Paper or concept title")
+
+    # add-edge
+    p = sub.add_parser("add-edge", help="Add typed edge to graph")
+    p.add_argument("wiki_root")
+    p.add_argument("--from", dest="from_id", required=True)
+    p.add_argument("--to", dest="to_id", required=True)
+    p.add_argument("--type", dest="edge_type", required=True)
+    p.add_argument("--evidence", default="")
+
+    # rebuild-context-brief
+    p = sub.add_parser("rebuild-context-brief", help="Regenerate context_brief.md")
+    p.add_argument("wiki_root")
+    p.add_argument("--max-chars", type=int, default=8000)
+
+    # rebuild-open-questions
+    p = sub.add_parser("rebuild-open-questions", help="Regenerate open_questions.md")
+    p.add_argument("wiki_root")
+
+    # stats
+    p = sub.add_parser("stats", help="Print wiki statistics")
+    p.add_argument("wiki_root")
+    p.add_argument("--json", action="store_true")
+
+    # maturity
+    p = sub.add_parser("maturity",
+                        help="Assess wiki maturity level (cold/warm/hot)")
+    p.add_argument("wiki_root")
+    p.add_argument("--json", action="store_true")
+
+    # log
+    p = sub.add_parser("log", help="Append audit log entry")
+    p.add_argument("wiki_root")
+    p.add_argument("message")
+
+    # read-meta
+    p = sub.add_parser("read-meta", help="Read frontmatter field(s) as JSON")
+    p.add_argument("path", help="Path to .md file")
+    p.add_argument("field", nargs="?", default=None, help="Specific field (omit for all)")
+
+    # set-meta
+    p = sub.add_parser("set-meta", help="Set a frontmatter field")
+    p.add_argument("path")
+    p.add_argument("field")
+    p.add_argument("value")
+    p.add_argument("--append", action="store_true",
+                   help="Append value to a list field instead of replacing")
+
+    # find
+    p = sub.add_parser("find", help="Search entities by frontmatter fields")
+    p.add_argument("wiki_root")
+    p.add_argument("entity_type", choices=ENTITY_DIRS)
+
+    # find-similar-concept
+    p = sub.add_parser("find-similar-concept",
+                       help="Detect existing concepts that semantically overlap with a candidate (call this BEFORE creating a new concept page)")
+    p.add_argument("wiki_root")
+    p.add_argument("title", help="Candidate concept title")
+    p.add_argument("--aliases", default="",
+                   help="Comma-separated list of candidate aliases / alternative names")
+
+    # find-similar-claim
+    p = sub.add_parser("find-similar-claim",
+                       help="Detect existing claims that semantically overlap with a candidate (call this BEFORE creating a new claim page)")
+    p.add_argument("wiki_root")
+    p.add_argument("title", help="Candidate claim title (the proposition itself)")
+    p.add_argument("--tags", default="",
+                   help="Comma-separated list of candidate tags (used as tiebreaker)")
+
+    # query
+    p = sub.add_parser("query", help="Cross-entity knowledge queries")
+    p.add_argument("wiki_root")
+    p.add_argument("subquery",
+                   choices=["weak-claims", "evidence-for", "orphans"])
+    p.add_argument("slug", nargs="?", help="Entity slug (for evidence-for)")
+    p.add_argument("--threshold", type=float, default=0.5)
+
+    # neighbors
+    p = sub.add_parser("neighbors", help="Graph neighborhood traversal")
+    p.add_argument("wiki_root")
+    p.add_argument("node_id", help="Node ID (e.g. papers/lora)")
+    p.add_argument("--depth", type=int, default=1)
+    p.add_argument("--edge-type", default=None,
+                   help="Comma-separated edge types to filter")
+    direction = p.add_mutually_exclusive_group()
+    direction.add_argument("--incoming", action="store_true")
+    direction.add_argument("--outgoing", action="store_true")
+
+    # compile-context
+    p = sub.add_parser("compile-context",
+                       help="Generate purpose-specific context")
+    p.add_argument("wiki_root")
+    p.add_argument("--for", dest="purpose", required=True,
+                   choices=list(CONTEXT_BUDGETS.keys()))
+    p.add_argument("--max-chars", type=int, default=8000)
+
+    # transition
+    p = sub.add_parser("transition", help="Transition entity lifecycle status")
+    p.add_argument("path")
+    p.add_argument("--to", dest="new_status", required=True)
+    p.add_argument("--reason", default="")
+
+    # batch-edges
+    p = sub.add_parser("batch-edges", help="Create edges from stdin JSON array")
+    p.add_argument("wiki_root")
+
+    # dedup-edges
+    p = sub.add_parser("dedup-edges",
+                       help="Deduplicate edges.jsonl after parallel ingest merge")
+    p.add_argument("wiki_root")
+
+    # rebuild-index
+    p = sub.add_parser("rebuild-index", help="Regenerate index.md from entity dirs")
+    p.add_argument("wiki_root")
+
+    # topic-backfill
+    p = sub.add_parser("topic-backfill",
+                       help="Append matching papers to topic seminal_works / SOTA tracker (post-merge sweep for /init)")
+    p.add_argument("wiki_root")
+
+    # checkpoint-save
+    p = sub.add_parser("checkpoint-save", help="Save item to batch checkpoint")
+    p.add_argument("wiki_root")
+    p.add_argument("task_id", help="Unique task identifier (e.g. init-2026-04-09)")
+    p.add_argument("item", help="Item identifier (e.g. paper filename or slug)")
+    p.add_argument("--failed", action="store_true", help="Mark item as failed instead of completed")
+
+    # checkpoint-load
+    p = sub.add_parser("checkpoint-load", help="Load batch checkpoint state")
+    p.add_argument("wiki_root")
+    p.add_argument("task_id")
+
+    # checkpoint-clear
+    p = sub.add_parser("checkpoint-clear", help="Remove a batch checkpoint")
+    p.add_argument("wiki_root")
+    p.add_argument("task_id")
+
+    # checkpoint-set-meta
+    p = sub.add_parser("checkpoint-set-meta",
+                       help="Persist a key/value pair in checkpoint metadata")
+    p.add_argument("wiki_root")
+    p.add_argument("task_id")
+    p.add_argument("key")
+    p.add_argument("value")
+
+    # checkpoint-get-meta
+    p = sub.add_parser("checkpoint-get-meta",
+                       help="Read a metadata value (raw) or the whole metadata dict (JSON)")
+    p.add_argument("wiki_root")
+    p.add_argument("task_id")
+    p.add_argument("key", nargs="?", default="",
+                   help="If given, print the raw value; otherwise print the whole metadata dict as JSON")
+
+    args = parser.parse_args()
+
+    if args.command == "init":
+        init_wiki(args.wiki_root)
+    elif args.command == "slug":
+        print(slugify(args.title))
+    elif args.command == "add-edge":
+        add_edge(args.wiki_root, args.from_id, args.to_id,
+                 args.edge_type, args.evidence)
+    elif args.command == "rebuild-context-brief":
+        rebuild_context_brief(args.wiki_root, args.max_chars)
+    elif args.command == "rebuild-open-questions":
+        rebuild_open_questions(args.wiki_root)
+    elif args.command == "stats":
+        get_stats(args.wiki_root, as_json=args.json)
+    elif args.command == "maturity":
+        get_maturity(args.wiki_root, as_json=args.json)
+    elif args.command == "log":
+        append_log(args.wiki_root, args.message)
+    elif args.command == "read-meta":
+        read_meta(args.path, args.field)
+    elif args.command == "set-meta":
+        set_meta(args.path, args.field, args.value, args.append)
+    elif args.command == "find":
+        # Parse remaining args as --field value pairs
+        filters: list[tuple[str, str]] = []
+        remaining = sys.argv[sys.argv.index("find") + 3:]  # skip find, wiki_root, entity_type
+        it = iter(remaining)
+        for arg in it:
+            if arg.startswith("--"):
+                field_name = arg[2:]
+                try:
+                    val = next(it)
+                except StopIteration:
+                    break
+                filters.append((field_name, val))
+        find_entities(args.wiki_root, args.entity_type, filters)
+    elif args.command == "find-similar-concept":
+        aliases = [a.strip() for a in args.aliases.split(",") if a.strip()]
+        find_similar_concept(args.wiki_root, args.title, aliases)
+    elif args.command == "find-similar-claim":
+        tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+        find_similar_claim(args.wiki_root, args.title, tags)
+    elif args.command == "query":
+        if args.subquery == "weak-claims":
+            query_weak_claims(args.wiki_root, args.threshold)
+        elif args.subquery == "evidence-for":
+            if not args.slug:
+                print(json.dumps({"status": "error",
+                                  "message": "evidence-for requires a claim slug"}))
+                sys.exit(1)
+            query_evidence_for(args.wiki_root, args.slug)
+        elif args.subquery == "orphans":
+            query_orphans(args.wiki_root)
+    elif args.command == "neighbors":
+        edge_type_list = (args.edge_type.split(",")
+                          if args.edge_type else None)
+        direction = ("incoming" if args.incoming
+                     else "outgoing" if args.outgoing
+                     else "both")
+        neighbors(args.wiki_root, args.node_id, args.depth,
+                  edge_type_list, direction)
+    elif args.command == "compile-context":
+        compile_context(args.wiki_root, args.purpose, args.max_chars)
+    elif args.command == "transition":
+        transition(args.path, args.new_status, args.reason)
+    elif args.command == "batch-edges":
+        batch_edges(args.wiki_root)
+    elif args.command == "dedup-edges":
+        dedup_edges(args.wiki_root)
+    elif args.command == "rebuild-index":
+        rebuild_index(args.wiki_root)
+    elif args.command == "topic-backfill":
+        topic_backfill(args.wiki_root)
+    elif args.command == "checkpoint-save":
+        checkpoint_save(args.wiki_root, args.task_id, args.item,
+                        status="failed" if args.failed else "completed")
+    elif args.command == "checkpoint-load":
+        checkpoint_load(args.wiki_root, args.task_id)
+    elif args.command == "checkpoint-clear":
+        checkpoint_clear(args.wiki_root, args.task_id)
+    elif args.command == "checkpoint-set-meta":
+        checkpoint_set_meta(args.wiki_root, args.task_id, args.key, args.value)
+    elif args.command == "checkpoint-get-meta":
+        checkpoint_get_meta(args.wiki_root, args.task_id, args.key)
+    else:
+        parser.print_help()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
